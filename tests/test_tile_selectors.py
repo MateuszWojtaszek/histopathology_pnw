@@ -106,3 +106,17 @@ def test_pick_max_per_image_spreads_and_fills():
     assert per.max() == 2 and len(per) == 4
     chosen, _ = pick_tiles(table, 12, rank, max_per_image=2, split_key=split_key)
     assert len(chosen) == 12 == len(set(chosen))  # the cap allows only 8: filled without it
+
+
+def test_pick_max_per_image_total_counts_earlier_rounds():
+    table, rank = ranked()  # top 10 scores all in image im3, next 10 in im2
+    before = {"im3": 3, "im2": 1}
+    chosen, _ = pick_tiles(
+        table, 6, rank, split_key=split_key, max_per_image_total=4, labeled_per_image=before
+    )
+    per = pd.Series([split_key(c)[0] for c in chosen]).value_counts().to_dict()
+    assert per == {"im3": 1, "im2": 3, "im1": 2}
+    chosen, _ = pick_tiles(
+        table, 20, rank, split_key=split_key, max_per_image_total=4, labeled_per_image=before
+    )
+    assert len(chosen) == 20 == len(set(chosen))  # the cap allows only 8: filled without it

@@ -30,6 +30,7 @@ RUNS = {
     "tta_kd_band": "al_tiles_tta_kd_band/fullflows_m64",  # A: percentiles 50-90
     "tta_kd_band_cap4": "al_tiles_tta_kd_band_cap4/fullflows_m64",  # B: + max 4 per image
     "tta_kd_cap4": "al_tiles_tta_kd_cap4/fullflows_m64",  # C: top-32, max 4 per image
+    "tta_kd_total8": "al_tiles_tta_kd_total8/fullflows_m64",  # D: top-32, max 8 per image in total
 }
 
 

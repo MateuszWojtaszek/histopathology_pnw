@@ -125,6 +125,8 @@ def pick_tiles(
     max_per_image: int | None = None,
     rng: np.random.Generator | None = None,
     split_key=None,
+    max_per_image_total: int | None = None,
+    labeled_per_image: dict[str, int] | None = None,
 ) -> tuple[list[str], pd.DataFrame]:
     """Choose `k` tiles; returns the chosen ids (in the order taken) and `scores` with
     `eligible`, `order_rank`, `pct`, `in_band` and `selected` columns.
@@ -138,6 +140,9 @@ def pick_tiles(
 
     `max_per_image`: at most this many tiles of one source image (`split_key` gives it); when
     the cap leaves fewer than `k` tiles, the rest is filled in the same order without the cap.
+
+    `max_per_image_total`: at most this many labelled tiles of one image over all rounds;
+    `labeled_per_image` gives the tiles each image already has. Filled the same way.
     """
     table = scores.assign(
         eligible=scores["n_nuclei"] >= min_nuclei,
@@ -159,13 +164,17 @@ def pick_tiles(
     )["tile_id"].tolist()
 
     chosen = best[:k]
-    if max_per_image is not None:
+    if max_per_image is not None or max_per_image_total is not None:
+        before = labeled_per_image or {}
         chosen, per_image = [], {}
         for t in best:
             image_id = split_key(t)[0]
-            if per_image.get(image_id, 0) < max_per_image:
+            new = per_image.get(image_id, 0)
+            if (max_per_image is None or new < max_per_image) and (
+                max_per_image_total is None or before.get(image_id, 0) + new < max_per_image_total
+            ):
                 chosen.append(t)
-                per_image[image_id] = per_image.get(image_id, 0) + 1
+                per_image[image_id] = new + 1
             if len(chosen) == k:
                 break
         chosen += [t for t in best if t not in set(chosen)][: k - len(chosen)]

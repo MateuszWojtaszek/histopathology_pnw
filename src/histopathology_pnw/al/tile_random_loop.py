@@ -27,6 +27,7 @@ import argparse
 import json
 import shutil
 import time
+from collections import Counter
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -81,6 +82,7 @@ class TileALConfig(RandomALConfig):
     # taking the top; None: the top of the ranking (al/tile_selectors.pick_tiles)
     band: tuple[float, float] | None = None
     max_per_image: int | None = None  # at most this many new tiles of one image per round
+    max_per_image_total: int | None = None  # at most this many labelled tiles of one image
 
     def __post_init__(self) -> None:
         if self.tile_selector not in SELECTORS:
@@ -270,6 +272,8 @@ def run_tile_random_al(
             max_per_image=cfg.max_per_image,
             rng=np.random.default_rng(cfg.seed * 1000 + len(labeled)),
             split_key=split_key,
+            max_per_image_total=cfg.max_per_image_total,
+            labeled_per_image=Counter(split_key(t)[0] for t in labeled),
         )
 
     val_images = [read_image(s.image_path) for s in val]
@@ -403,6 +407,9 @@ def main() -> None:
     )
     parser.add_argument("--max-per-image", type=int, help="new tiles per image and round")
     parser.add_argument(
+        "--max-per-image-total", type=int, help="labelled tiles per image over all rounds"
+    )
+    parser.add_argument(
         "--init-from", type=Path, help="copy student_init.pth from this run (paired comparison)"
     )
     parser.add_argument("--smoke", action="store_true", help="2 tiny rounds, 1 epoch (code check)")
@@ -434,6 +441,7 @@ def main() -> None:
             tile_selector=args.selector,
             band=args.band,
             max_per_image=args.max_per_image,
+            max_per_image_total=args.max_per_image_total,
         )
         if args.smoke:
             cfg.initial, cfg.step, cfg.max_labeled = 4, 4, 8
