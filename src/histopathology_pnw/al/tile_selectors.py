@@ -117,15 +117,57 @@ def combine_tta(table: pd.DataFrame, min_nuclei: int = MIN_NUCLEI) -> pd.DataFra
 
 
 def pick_tiles(
-    scores: pd.DataFrame, k: int, rank: dict[str, int], min_nuclei: int = MIN_NUCLEI
+    scores: pd.DataFrame,
+    k: int,
+    rank: dict[str, int],
+    min_nuclei: int = MIN_NUCLEI,
+    band: tuple[float, float] | None = None,
+    max_per_image: int | None = None,
+    rng: np.random.Generator | None = None,
+    split_key=None,
 ) -> tuple[list[str], pd.DataFrame]:
-    """The `k` best tiles: candidates with >= min_nuclei by score (ties: earlier in the seed's
-    permutation), then the remaining tiles in permutation order. Returns the chosen ids (best
-    first) and `scores` with `eligible`, `order_rank` and `selected` columns."""
+    """Choose `k` tiles; returns the chosen ids (in the order taken) and `scores` with
+    `eligible`, `order_rank`, `pct`, `in_band` and `selected` columns.
+
+    Default: candidates with >= min_nuclei by score (ties: earlier in the seed's permutation),
+    then the remaining tiles in permutation order.
+
+    `band=(lo, hi)`: take the tiles whose score percentile among the candidates is in (lo, hi],
+    in random order (`rng`), before all others. The top of the ranking (most uncertain) is
+    skipped on purpose: those tiles are often ambiguous even for an expert.
+
+    `max_per_image`: at most this many tiles of one source image (`split_key` gives it); when
+    the cap leaves fewer than `k` tiles, the rest is filled in the same order without the cap.
+    """
     table = scores.assign(
         eligible=scores["n_nuclei"] >= min_nuclei,
         order_rank=[rank[t] for t in scores["tile_id"]],
     )
-    best = table.sort_values(["eligible", "score", "order_rank"], ascending=[False, False, True])
-    chosen = best["tile_id"].head(k).tolist()
+    table["pct"] = table["score"].where(table["eligible"]).rank(pct=True)
+    in_band = pd.Series(False, index=table.index)
+    if band is not None:
+        lo, hi = band
+        in_band = table["eligible"] & (table["pct"] > lo) & (table["pct"] <= hi)
+    table["in_band"] = in_band
+    table["_shuffle"] = 0.0
+    if band is not None:
+        rng = rng or np.random.default_rng(0)
+        table.loc[in_band, "_shuffle"] = rng.random(int(in_band.sum()))
+    best = table.sort_values(
+        ["in_band", "_shuffle", "eligible", "score", "order_rank"],
+        ascending=[False, True, False, False, True],
+    )["tile_id"].tolist()
+
+    chosen = best[:k]
+    if max_per_image is not None:
+        chosen, per_image = [], {}
+        for t in best:
+            image_id = split_key(t)[0]
+            if per_image.get(image_id, 0) < max_per_image:
+                chosen.append(t)
+                per_image[image_id] = per_image.get(image_id, 0) + 1
+            if len(chosen) == k:
+                break
+        chosen += [t for t in best if t not in set(chosen)][: k - len(chosen)]
+    table = table.drop(columns="_shuffle")
     return chosen, table.assign(selected=table["tile_id"].isin(chosen))

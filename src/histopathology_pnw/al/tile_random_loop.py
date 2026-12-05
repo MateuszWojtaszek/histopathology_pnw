@@ -77,10 +77,18 @@ class TileALConfig(RandomALConfig):
     rounds: list[int] | None = None  # train only these n_labeled (default: round_sizes)
     # how the next tiles are chosen (al/tile_selectors.py; "oracle_peek" is a diagnostic)
     tile_selector: str = "random"
+    # (lo, hi): draw the next tiles at random from the score percentiles (lo, hi] instead of
+    # taking the top; None: the top of the ranking (al/tile_selectors.pick_tiles)
+    band: tuple[float, float] | None = None
+    max_per_image: int | None = None  # at most this many new tiles of one image per round
 
     def __post_init__(self) -> None:
         if self.tile_selector not in SELECTORS:
             raise ValueError(f"tile_selector must be one of {SELECTORS}")
+        if self.band is not None:
+            self.band = tuple(self.band)
+            if not 0 <= self.band[0] < self.band[1] <= 1:
+                raise ValueError("band must be 0 <= lo < hi <= 1")
 
 
 def tile_key(image_id: str, tile: int) -> str:
@@ -254,7 +262,15 @@ def run_tile_random_al(
             scores = tta_kd_tile_scores(
                 student, unlabeled, images, split_key, tile_key, masks, cfg.tile, cfg.stride
             )
-        return pick_tiles(scores, k, rank)
+        return pick_tiles(
+            scores,
+            k,
+            rank,
+            band=cfg.band,
+            max_per_image=cfg.max_per_image,
+            rng=np.random.default_rng(cfg.seed * 1000 + len(labeled)),
+            split_key=split_key,
+        )
 
     val_images = [read_image(s.image_path) for s in val]
     val_gt = [read_mask(s) for s in val]
@@ -379,6 +395,14 @@ def main() -> None:
     )
     parser.add_argument("--selector", choices=SELECTORS, default="random")
     parser.add_argument(
+        "--band",
+        type=float,
+        nargs=2,
+        metavar=("LO", "HI"),
+        help="draw from these score percentiles, e.g. 0.5 0.9 (default: take the top)",
+    )
+    parser.add_argument("--max-per-image", type=int, help="new tiles per image and round")
+    parser.add_argument(
         "--init-from", type=Path, help="copy student_init.pth from this run (paired comparison)"
     )
     parser.add_argument("--smoke", action="store_true", help="2 tiny rounds, 1 epoch (code check)")
@@ -408,6 +432,8 @@ def main() -> None:
             margin=args.margin,
             rounds=args.rounds,
             tile_selector=args.selector,
+            band=args.band,
+            max_per_image=args.max_per_image,
         )
         if args.smoke:
             cfg.initial, cfg.step, cfg.max_labeled = 4, 4, 8

@@ -76,3 +76,33 @@ def test_combine_tta_and_pick_fill_with_permutation_order():
     assert s.loc["y", "score"] == 1.0 and s.loc["x", "score"] == 0.5 and s.loc["z", "score"] == 0
     chosen, _ = pick_tiles(s.reset_index(), 3, {"x": 3, "y": 2, "z": 1, "w": 0})
     assert chosen == ["y", "x", "w"]  # ineligible tiles last, in permutation order
+
+
+def ranked(n_images=4, per_image=10):
+    """Scores 0..1 spread over tiles of several images, all eligible."""
+    ids = [tile_key(f"im{i}", t) for i in range(n_images) for t in range(per_image)]
+    score = np.linspace(0, 1, len(ids))
+    table = pd.DataFrame({"tile_id": ids, "n_nuclei": 10, "score": score})
+    return table, {k: i for i, k in enumerate(ids)}
+
+
+def test_pick_band_skips_the_top_and_draws_inside_the_band():
+    table, rank = ranked()  # 40 tiles; band (0.5, 0.9] = 16 tiles
+    chosen, t = pick_tiles(table, 8, rank, band=(0.5, 0.9), rng=np.random.default_rng(0))
+    t = t.set_index("tile_id")
+    assert len(chosen) == 8 == len(set(chosen)) and t.loc[chosen, "in_band"].all()
+    assert t["in_band"].sum() == 16 and not t.loc[chosen, "pct"].gt(0.9).any()
+    again, _ = pick_tiles(table, 8, rank, band=(0.5, 0.9), rng=np.random.default_rng(0))
+    other, _ = pick_tiles(table, 8, rank, band=(0.5, 0.9), rng=np.random.default_rng(1))
+    assert again == chosen and other != chosen  # random inside the band, fixed by the seed
+    many, _ = pick_tiles(table, 20, rank, band=(0.5, 0.9), rng=np.random.default_rng(0))
+    assert set(t.index[t["in_band"]]) <= set(many) and len(many) == 20  # band, then the top
+
+
+def test_pick_max_per_image_spreads_and_fills():
+    table, rank = ranked()  # top 10 scores all in image im3
+    chosen, _ = pick_tiles(table, 8, rank, max_per_image=2, split_key=split_key)
+    per = pd.Series([split_key(c)[0] for c in chosen]).value_counts()
+    assert per.max() == 2 and len(per) == 4
+    chosen, _ = pick_tiles(table, 12, rank, max_per_image=2, split_key=split_key)
+    assert len(chosen) == 12 == len(set(chosen))  # the cap allows only 8: filled without it
