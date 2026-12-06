@@ -2,3 +2,5 @@
     remote = wcss
 ['remote "wcss"']
     url = ssh://wcss/lustre/pd01/hpc-martinta-1783643755/mateusz/dvc-store
+['remote "results_wcss"']
+    url = ssh://wcss/lustre/pd01/hpc-martinta-1783643755/barpro2920/dvc-store
