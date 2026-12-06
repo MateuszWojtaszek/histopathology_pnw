@@ -1,0 +1,7 @@
+outs:
+- md5: 10a7212adf279df9e220c81834008c18.dir
+  size: 9614640
+  nfiles: 165
+  hash: md5
+  path: tile_selectors_cap_seeds012
+  remote: results_wcss
