@@ -36,6 +36,9 @@ from histopathology_pnw.uncertainty.patches import (
 )
 
 SELECTORS = ("random", "oracle_peek", "tta_kd")
+# added for the small-budget tile runs (8 -> 64 tiles); see the section at the end of this module
+NEW_SELECTORS = ("med_kd", "mc_kd", "kcenter", "kmeans_hard")
+SELECTORS = SELECTORS + NEW_SELECTORS
 MIN_NUCLEI = 5
 
 
@@ -179,4 +182,215 @@ def pick_tiles(
                 break
         chosen += [t for t in best if t not in set(chosen)][: k - len(chosen)]
     table = table.drop(columns="_shuffle")
+    return chosen, table.assign(selected=table["tile_id"].isin(chosen))
+
+
+# ---- selectors of the small-budget tile runs ---------------------------------------------------
+# - "med_kd": like "tta_kd", but with the MEDIAN contour instability K of the nuclei of a tile
+#   (K_median) instead of the mean: offline (2026-12-07) it tracked the contour error of the tile
+#   better than the mean in 22/22 students. Score = mean percentile rank of K_median and unstable.
+# - "mc_kd": the same score from MC over rdrop (`uncertainty/mc_rdrop.py`: the ordinary
+#   prediction + T passes with stochastic depth, i.e. whole encoder blocks randomly skipped, the
+#   CPSAM analogue of MC-Dropout) instead of the D4 rotations.
+# - "kcenter": diversity only, greedy k-Center (Sener & Savarese 2018) on the tile features of
+#   the ORIGINAL SAM encoder (`uncertainty/tile_embeddings.py`, never trained on cells): every
+#   pick is the candidate farthest from its nearest labelled or already picked tile.
+# - "kmeans_hard": diversity + difficulty: k-means of the candidate features into k groups, from
+#   each group the tile with the highest med_kd score.
+# Candidates of every selector are tiles with >= min_nuclei nuclei of the student; when there are
+# too few, the rest is filled in the order of the seed's permutation (as `pick_tiles`).
+
+
+def _kd_from_prediction(pred: tta.TTAPrediction, image_id, tiles, size, stride, tile_key) -> list:
+    """Rows (tile_id, n_nuclei, K_mean, K_median, unstable, ...) of `tiles` from a prediction
+    with versions (TTA or MC)."""
+    nuclei, _ = tta.nucleus_uncertainty(pred)
+    grid = TileGrid(*pred.masks[0].shape, size=size, stride=stride)
+    u = tile_uncertainty(nuclei, pred, grid).set_index("tile")
+    cy, cx = centroids(pred.masks[0])
+    lab = nuclei["label"].to_numpy()
+    owner = grid.tile_of(cy[lab - 1], cx[lab - 1]) if len(lab) else np.zeros(0, int)
+    k_median = nuclei.assign(tile=owner).groupby("tile")["K"].median()
+    return [
+        {
+            "tile_id": tile_key(image_id, t),
+            "n_nuclei": int(u.loc[t, "n_nuclei"]),
+            "K_mean": u.loc[t, "K_mean"],
+            "K_median": k_median.get(t, np.nan),
+            "frac_D_lt1": u.loc[t, "frac_D_lt1"],
+            "E_extra": u.loc[t, "E_extra"],
+            "unstable": u.loc[t, "unstable"],
+        }
+        for t in tiles
+    ]
+
+
+def combine_kd(table: pd.DataFrame, min_nuclei: int = MIN_NUCLEI) -> pd.DataFrame:
+    """Score = mean percentile rank of K_median and unstable among tiles with >= min_nuclei."""
+    ok = table["n_nuclei"] >= min_nuclei
+    ranks = table.loc[ok, ["K_median", "unstable"]].rank(pct=True)
+    table = table.assign(rank_K=ranks["K_median"], rank_unstable=ranks["unstable"])
+    return table.assign(score=table[["rank_K", "rank_unstable"]].mean(axis=1).fillna(0.0))
+
+
+def med_kd_tile_scores(
+    student, keys, images, split_key, tile_key, size=256, stride=248
+) -> pd.DataFrame:
+    """med_kd score of every unlabelled tile from the D4 TTA of its whole pool image."""
+    rows = []
+    for image_id, tiles in _by_image(keys, split_key).items():
+        pred = tta.predict_tta(student, images[image_id])
+        rows += _kd_from_prediction(pred, image_id, tiles, size, stride, tile_key)
+    return combine_kd(pd.DataFrame(rows))
+
+
+def mc_kd_tile_scores(
+    student, keys, images, split_key, tile_key, size=256, stride=248, passes=8, seed=0
+) -> pd.DataFrame:
+    """med_kd score from MC over rdrop (`passes` stochastic-depth passes per pool image).
+
+    The passes of the i-th image use the seed `seed + i` (reproducible, different per image).
+    """
+    from histopathology_pnw.uncertainty.mc_rdrop import predict_mc
+
+    rows = []
+    for i, (image_id, tiles) in enumerate(_by_image(keys, split_key).items()):
+        pred, _ = predict_mc(student, images[image_id], passes, seed=seed + i)
+        rows += _kd_from_prediction(pred, image_id, tiles, size, stride, tile_key)
+    return combine_kd(pd.DataFrame(rows))
+
+
+def load_tile_embeddings(path, tile_key, size=256, stride=248) -> dict[str, np.ndarray]:
+    """{tile key: L2-normalised feature vector} from `tile_embeddings.py` output
+    (`<stem>_neck.npy` or `<stem>_blocks.npy` and `<stem>_index.csv`)."""
+    from pathlib import Path
+
+    path = Path(path)
+    stem = str(path)[: str(path).rfind("_")]
+    feats = np.load(path)
+    index = pd.read_csv(f"{stem}_index.csv")
+    if len(index) != len(feats):
+        raise ValueError(f"{path}: {len(feats)} vectors but {len(index)} index rows")
+    steps = index.groupby("image_id")["x0"].apply(lambda x: sorted(set(x)))
+    if not all(len(v) < 2 or (v[1] - v[0] == stride) for v in steps) or not (
+        index["w"].max() == size
+    ):
+        raise ValueError(f"{path}: not the grid of the tile AL loop ({size} px every {stride} px)")
+    feats = feats / np.maximum(np.linalg.norm(feats, axis=1, keepdims=True), 1e-12)
+    return {
+        tile_key(i, int(t)): f
+        for i, t, f in zip(index["image_id"], index["tile"], feats, strict=True)
+    }
+
+
+def _nuclei_per_tile(student, keys, images, split_key, tile_key, size, stride) -> dict[str, int]:
+    """Number of the student's nuclei in every tile of `keys` (one prediction per image)."""
+    out = {}
+    for image_id, tiles in _by_image(keys, split_key).items():
+        pred = predict(student, [images[image_id]], progress=False)[0]
+        n = _student_counts(pred, TileGrid(*pred.shape, size=size, stride=stride))
+        out |= {tile_key(image_id, t): int(n[t]) for t in tiles}
+    return out
+
+
+def _fill(chosen: list[str], k: int, rank: dict[str, int], unlabeled: list[str]) -> list[str]:
+    """Complete `chosen` to k tiles in the order of the seed's permutation."""
+    taken = set(chosen)
+    rest = sorted((t for t in unlabeled if t not in taken), key=rank.__getitem__)
+    return chosen + rest[: k - len(chosen)]
+
+
+def kcenter_pick(
+    features: dict[str, np.ndarray],
+    candidates: list[str],
+    labeled: list[str],
+    k: int,
+) -> list[str]:
+    """Greedy k-Center: k candidates, each the farthest (Euclidean) from its nearest centre;
+    centres = labelled tiles + tiles picked so far. Without labelled tiles the first pick is the
+    first candidate."""
+    if k <= 0 or not candidates:
+        return []
+    X = np.stack([features[t] for t in candidates])
+    if labeled:
+        C = np.stack([features[t] for t in labeled])
+        d = np.min(((X[:, None, :] - C[None, :, :]) ** 2).sum(-1), axis=1)
+    else:
+        d = np.full(len(candidates), np.inf)
+    chosen = []
+    for _ in range(min(k, len(candidates))):
+        j = int(np.argmax(d)) if np.isfinite(d).any() else 0
+        chosen.append(candidates[j])
+        d = np.minimum(d, ((X - X[j]) ** 2).sum(-1))
+        d[j] = -np.inf
+    return chosen
+
+
+def kcenter_select(
+    student,
+    unlabeled,
+    labeled,
+    k,
+    images,
+    features,
+    rank,
+    split_key,
+    tile_key,
+    size=256,
+    stride=248,
+    min_nuclei=MIN_NUCLEI,
+) -> tuple[list[str], pd.DataFrame]:
+    """k-Center on the SAM features among tiles with >= min_nuclei nuclei of the student."""
+    n = _nuclei_per_tile(student, unlabeled, images, split_key, tile_key, size, stride)
+    candidates = [t for t in unlabeled if n[t] >= min_nuclei]
+    chosen = _fill(kcenter_pick(features, candidates, labeled, k), k, rank, unlabeled)
+    table = pd.DataFrame({"tile_id": unlabeled, "n_nuclei": [n[t] for t in unlabeled]})
+    table["eligible"] = table["n_nuclei"] >= min_nuclei
+    table["order"] = table["tile_id"].map({t: i for i, t in enumerate(chosen)})
+    return chosen, table.assign(selected=table["tile_id"].isin(chosen))
+
+
+def kmeans_hard_pick(
+    features: dict[str, np.ndarray], scores: pd.DataFrame, k: int, seed: int = 0
+) -> tuple[list[str], np.ndarray]:
+    """k-means of the candidate features (`scores.tile_id`) into k groups; from each group the
+    tile with the highest `score`. Returns (picked, group of every row of `scores`). Empty groups
+    are filled from the overall score ranking."""
+    from scipy.cluster.vq import kmeans2
+
+    if k <= 0 or scores.empty:
+        return [], np.zeros(len(scores), int)
+    X = np.stack([features[t] for t in scores["tile_id"]]).astype(np.float64)
+    k_eff = min(k, len(scores))
+    _, groups = kmeans2(X, k_eff, minit="++", seed=seed)
+    tab = scores.assign(group=groups)
+    best = tab.sort_values("score", ascending=False).groupby("group", sort=False).head(1)
+    picked = best["tile_id"].tolist()
+    if len(picked) < k_eff:
+        rest = tab.sort_values("score", ascending=False)["tile_id"]
+        picked += [t for t in rest if t not in set(picked)][: k_eff - len(picked)]
+    return picked, groups
+
+
+def kmeans_hard_select(
+    student,
+    unlabeled,
+    k,
+    images,
+    features,
+    rank,
+    split_key,
+    tile_key,
+    size=256,
+    stride=248,
+    min_nuclei=MIN_NUCLEI,
+    seed=0,
+) -> tuple[list[str], pd.DataFrame]:
+    """k-means groups on the SAM features, the hardest tile (med_kd score) of every group."""
+    scores = med_kd_tile_scores(student, unlabeled, images, split_key, tile_key, size, stride)
+    ok = scores["n_nuclei"] >= min_nuclei
+    picked, groups = kmeans_hard_pick(features, scores[ok].reset_index(drop=True), k, seed)
+    chosen = _fill(picked, k, rank, unlabeled)
+    table = scores.assign(eligible=ok, group=-1)
+    table.loc[ok, "group"] = groups
     return chosen, table.assign(selected=table["tile_id"].isin(chosen))

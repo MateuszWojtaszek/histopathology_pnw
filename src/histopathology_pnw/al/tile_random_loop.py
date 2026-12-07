@@ -40,6 +40,11 @@ from cellpose.train import train_seg
 from histopathology_pnw.al.random_loop import RandomALConfig, _free_memory, round_sizes
 from histopathology_pnw.al.tile_selectors import (
     SELECTORS,
+    kcenter_select,
+    kmeans_hard_select,
+    load_tile_embeddings,
+    mc_kd_tile_scores,
+    med_kd_tile_scores,
     oracle_peek_tile_scores,
     pick_tiles,
     tta_kd_tile_scores,
@@ -78,6 +83,9 @@ class TileALConfig(RandomALConfig):
     rounds: list[int] | None = None  # train only these n_labeled (default: round_sizes)
     # how the next tiles are chosen (al/tile_selectors.py; "oracle_peek" is a diagnostic)
     tile_selector: str = "random"
+    # SAM tile features (uncertainty/tile_embeddings.py, grid 256/248) for kcenter / kmeans_hard;
+    # None: <outputs>/tile_embeddings/monuseg/sam_vitl_g256s248_neck.npy
+    embeddings: str | None = None
     # (lo, hi): draw the next tiles at random from the score percentiles (lo, hi] instead of
     # taking the top; None: the top of the ranking (al/tile_selectors.pick_tiles)
     band: tuple[float, float] | None = None
@@ -250,15 +258,67 @@ def run_tile_random_al(
         del images, masks  # the other selectors segment the whole pool images
     order = draw_order(keys, cfg.seed)
     rank = {k: r for r, k in enumerate(order)}
+    features = None
+    if cfg.tile_selector in ("kcenter", "kmeans_hard"):
+        emb = cfg.embeddings or (
+            Settings().outputs_dir / "tile_embeddings" / "monuseg" / "sam_vitl_g256s248_neck.npy"
+        )
+        features = load_tile_embeddings(emb, tile_key, cfg.tile, cfg.stride)
+        missing = [k for k in keys if k not in features]
+        if missing:
+            raise ValueError(f"{len(missing)} pool tiles have no SAM features, e.g. {missing[0]}")
 
     def select_next(student, labeled: list[str], k: int) -> tuple[list[str], pd.DataFrame | None]:
         done_tiles = set(labeled)
         unlabeled = [t for t in order if t not in done_tiles]
         if cfg.tile_selector == "random" or k == 0:
             return unlabeled[:k], None
+        if cfg.tile_selector == "kcenter":
+            return kcenter_select(
+                student,
+                unlabeled,
+                labeled,
+                k,
+                images,
+                features,
+                rank,
+                split_key,
+                tile_key,
+                cfg.tile,
+                cfg.stride,
+            )
+        if cfg.tile_selector == "kmeans_hard":
+            return kmeans_hard_select(
+                student,
+                unlabeled,
+                k,
+                images,
+                features,
+                rank,
+                split_key,
+                tile_key,
+                cfg.tile,
+                cfg.stride,
+                seed=cfg.seed * 1000 + len(labeled),
+            )
         if cfg.tile_selector == "oracle_peek":
             scores = oracle_peek_tile_scores(
                 student, unlabeled, images, masks, split_key, tile_key, cfg.tile, cfg.stride
+            )
+        elif cfg.tile_selector == "med_kd":
+            scores = med_kd_tile_scores(
+                student, unlabeled, images, split_key, tile_key, cfg.tile, cfg.stride
+            )
+        elif cfg.tile_selector == "mc_kd":
+            scores = mc_kd_tile_scores(
+                student,
+                unlabeled,
+                images,
+                split_key,
+                tile_key,
+                cfg.tile,
+                cfg.stride,
+                seed=cfg.seed * 1000 + len(labeled),
             )
         else:
             scores = tta_kd_tile_scores(
@@ -412,6 +472,9 @@ def main() -> None:
     parser.add_argument(
         "--init-from", type=Path, help="copy student_init.pth from this run (paired comparison)"
     )
+    parser.add_argument(
+        "--embeddings", help="SAM tile features (.npy, grid 256/248) for kcenter / kmeans_hard"
+    )
     parser.add_argument("--smoke", action="store_true", help="2 tiny rounds, 1 epoch (code check)")
     args = parser.parse_args()
 
@@ -442,6 +505,7 @@ def main() -> None:
             band=args.band,
             max_per_image=args.max_per_image,
             max_per_image_total=args.max_per_image_total,
+            embeddings=args.embeddings,
         )
         if args.smoke:
             cfg.initial, cfg.step, cfg.max_labeled = 4, 4, 8
