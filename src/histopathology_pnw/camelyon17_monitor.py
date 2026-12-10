@@ -82,7 +82,7 @@ def queue_info() -> str:
 
 def report(a) -> None:
     out = find_outputs(a.outputs)
-    root = out / "al_random_c17" / a.mode
+    root = out / f"al_{a.method}_c17" / a.mode
     seed_dir, st = newest_status(root)
     print("=" * 72)
     print(time.strftime("%Y-%m-%d %H:%M:%S"), "| wyniki:", root)
@@ -148,6 +148,7 @@ def report(a) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     ap.add_argument("--mode", default="full", choices=("smoke", "full"))
+    ap.add_argument("--method", default="random", choices=("random", "coreset", "typiclust", "kmeans"), help="który selektor podglądać")
     ap.add_argument("--outputs", default=None, help="katalog outputs (domyślnie PNW_OUTPUTS_DIR albo ./outputs)")
     ap.add_argument("--log", default=None, help="plik logu (Slurm lub ~/.cellpose/run.log)")
     ap.add_argument("--watch", type=int, default=0, help="odświeżaj co N sekund")
