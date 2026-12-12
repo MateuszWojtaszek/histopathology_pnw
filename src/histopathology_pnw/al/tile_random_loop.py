@@ -40,6 +40,7 @@ from cellpose.train import train_seg
 from histopathology_pnw.al.random_loop import RandomALConfig, _free_memory, round_sizes
 from histopathology_pnw.al.tile_selectors import (
     SELECTORS,
+    dist_kd_tile_scores,
     kcenter_select,
     kmeans_hard_select,
     load_tile_embeddings,
@@ -91,10 +92,15 @@ class TileALConfig(RandomALConfig):
     band: tuple[float, float] | None = None
     max_per_image: int | None = None  # at most this many new tiles of one image per round
     max_per_image_total: int | None = None  # at most this many labelled tiles of one image
+    # round checkpoints on disk: "all", "last" (only the newest round's student) or "none";
+    # the loop never reads them back (selection uses the student in memory)
+    keep_checkpoints: str = "all"
 
     def __post_init__(self) -> None:
         if self.tile_selector not in SELECTORS:
             raise ValueError(f"tile_selector must be one of {SELECTORS}")
+        if self.keep_checkpoints not in ("all", "last", "none"):
+            raise ValueError("keep_checkpoints must be all, last or none")
         if self.band is not None:
             self.band = tuple(self.band)
             if not 0 <= self.band[0] < self.band[1] <= 1:
@@ -213,6 +219,15 @@ def cut_pool(
     return keys, tile_images, tile_masks
 
 
+def prune_checkpoints(out_dir: Path, keep: str, newest: Path) -> None:
+    """Delete round checkpoints: all but `newest` ("last"), all ("none"), none ("all")."""
+    if keep == "all":
+        return
+    for path in out_dir.glob("round_*/models/student"):
+        if keep == "none" or path.resolve() != newest.resolve():
+            path.unlink()
+
+
 def draw_order(keys: list[str], seed: int) -> list[str]:
     """The seed's permutation of the pool tiles; round n labels the first n."""
     rng = np.random.default_rng(seed)
@@ -307,6 +322,10 @@ def run_tile_random_al(
             )
         elif cfg.tile_selector == "med_kd":
             scores = med_kd_tile_scores(
+                student, unlabeled, images, split_key, tile_key, cfg.tile, cfg.stride
+            )
+        elif cfg.tile_selector == "dist_kd":
+            scores = dist_kd_tile_scores(
                 student, unlabeled, images, split_key, tile_key, cfg.tile, cfg.stride
             )
         elif cfg.tile_selector == "mc_kd":
@@ -432,6 +451,7 @@ def run_tile_random_al(
 
         del student
         _free_memory()
+        prune_checkpoints(out_dir, cfg.keep_checkpoints, Path(checkpoint))
         if cfg.stop_at_oracle and oracle_val_pq is not None and summary["pq"] >= oracle_val_pq:
             print(f"student reached the oracle (PQ {oracle_val_pq:.4f}); stopping")
             break
@@ -473,6 +493,17 @@ def main() -> None:
         "--init-from", type=Path, help="copy student_init.pth from this run (paired comparison)"
     )
     parser.add_argument(
+        "--keep-checkpoints",
+        choices=("all", "last", "none"),
+        default="all",
+        help="round checkpoints kept on disk (last: only the newest round's student)",
+    )
+    parser.add_argument(
+        "--link-init",
+        action="store_true",
+        help="with --init-from: symlink student_init.pth instead of copying 1.2 GB",
+    )
+    parser.add_argument(
         "--embeddings", help="SAM tile features (.npy, grid 256/248) for kcenter / kmeans_hard"
     )
     parser.add_argument("--smoke", action="store_true", help="2 tiny rounds, 1 epoch (code check)")
@@ -506,6 +537,7 @@ def main() -> None:
             max_per_image=args.max_per_image,
             max_per_image_total=args.max_per_image_total,
             embeddings=args.embeddings,
+            keep_checkpoints=args.keep_checkpoints,
         )
         if args.smoke:
             cfg.initial, cfg.step, cfg.max_labeled = 4, 4, 8
@@ -515,9 +547,13 @@ def main() -> None:
         if args.init_from and not init.is_file():
             source = args.init_from / f"seed{seed}" / "student_init.pth"
             out_dir.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source, init.with_suffix(".partial"))
-            init.with_suffix(".partial").replace(init)
-            print(f"student init copied from {source}")
+            if args.link_init:
+                init.symlink_to(source.resolve())
+                print(f"student init linked to {source}")
+            else:
+                shutil.copyfile(source, init.with_suffix(".partial"))
+                init.with_suffix(".partial").replace(init)
+                print(f"student init copied from {source}")
         run_tile_random_al(cfg, pool, val, out_dir, oracle_val_pq, device)
 
 

@@ -38,7 +38,7 @@ from histopathology_pnw.uncertainty.patches import (
 SELECTORS = ("random", "oracle_peek", "tta_kd")
 # added for the small-budget tile runs (8 -> 64 tiles); see the section at the end of this module
 NEW_SELECTORS = ("med_kd", "mc_kd", "kcenter", "kmeans_hard")
-SELECTORS = SELECTORS + NEW_SELECTORS
+SELECTORS = SELECTORS + NEW_SELECTORS + ("dist_kd",)  # dist_kd: section at the end
 MIN_NUCLEI = 5
 
 
@@ -201,10 +201,13 @@ def pick_tiles(
 # too few, the rest is filled in the order of the seed's permutation (as `pick_tiles`).
 
 
-def _kd_from_prediction(pred: tta.TTAPrediction, image_id, tiles, size, stride, tile_key) -> list:
+def _kd_from_prediction(
+    pred: tta.TTAPrediction, image_id, tiles, size, stride, tile_key, nuclei=None
+) -> list:
     """Rows (tile_id, n_nuclei, K_mean, K_median, unstable, ...) of `tiles` from a prediction
-    with versions (TTA or MC)."""
-    nuclei, _ = tta.nucleus_uncertainty(pred)
+    with versions (TTA or MC); `nuclei`: `tta.nucleus_uncertainty(pred)` if already computed."""
+    if nuclei is None:
+        nuclei, _ = tta.nucleus_uncertainty(pred)
     grid = TileGrid(*pred.masks[0].shape, size=size, stride=stride)
     u = tile_uncertainty(nuclei, pred, grid).set_index("tile")
     cy, cx = centroids(pred.masks[0])
@@ -394,3 +397,60 @@ def kmeans_hard_select(
     table = scores.assign(eligible=ok, group=-1)
     table.loc[ok, "group"] = groups
     return chosen, table.assign(selected=table["tile_id"].isin(chosen))
+
+
+# ---- "dist_kd": the distribution of K in a tile instead of its mean ---------------------------
+# Score = mean percentile rank of `frac_K_hi` (share of the tile's nuclei whose contour
+# instability K is above the `K_QUANTILE` quantile of K over all nuclei of the candidate tiles,
+# i.e. of the unlabelled pool scored in this round; no labels) and `unstable`. A mean K hides a
+# few very unstable nuclei among many stable ones; the share counts them. Offline screening
+# (2026-12-12, tile_scores_mc of Mateusz: 12 tile-AL students, seeds 0-5, rounds 16 and 32):
+# Spearman rho with 1 - PQ(student, oracle) per tile 0.640 (tta_kd 0.636), top-32 gap closure
+# 0.771 (tta_kd 0.705, med_kd 0.783), above tta_kd in 11/12 students. Cellprob (U_MI, U_H,
+# U_TTA) and nucleus shape (geometry.py) scored clearly below `unstable` alone and were left out.
+K_QUANTILE = 0.75
+
+
+def combine_dist(table: pd.DataFrame, min_nuclei: int = MIN_NUCLEI) -> pd.DataFrame:
+    """Score = mean percentile rank of frac_K_hi and unstable among tiles with >= min_nuclei."""
+    ok = table["n_nuclei"] >= min_nuclei
+    ranks = table.loc[ok, ["frac_K_hi", "unstable"]].rank(pct=True)
+    table = table.assign(rank_K=ranks["frac_K_hi"], rank_unstable=ranks["unstable"])
+    return table.assign(score=table[["rank_K", "rank_unstable"]].mean(axis=1).fillna(0.0))
+
+
+def dist_kd_tile_scores(
+    student,
+    keys,
+    images,
+    split_key,
+    tile_key,
+    size=256,
+    stride=248,
+    q=K_QUANTILE,
+    min_nuclei=MIN_NUCLEI,
+) -> pd.DataFrame:
+    """dist_kd score of every unlabelled tile from the D4 TTA of its whole pool image."""
+    rows, k_of_tile = [], {}
+    for image_id, tiles in _by_image(keys, split_key).items():
+        pred = tta.predict_tta(student, images[image_id])
+        nuclei, _ = tta.nucleus_uncertainty(pred)
+        grid = TileGrid(*pred.masks[0].shape, size=size, stride=stride)
+        cy, cx = centroids(pred.masks[0])
+        lab = nuclei["label"].to_numpy()
+        owner = grid.tile_of(cy[lab - 1], cx[lab - 1]) if len(lab) else np.zeros(0, int)
+        k_by = nuclei.assign(tile=owner).groupby("tile")["K"]
+        for row in _kd_from_prediction(pred, image_id, tiles, size, stride, tile_key, nuclei):
+            t = split_key(row["tile_id"])[1]
+            k_of_tile[row["tile_id"]] = k_by.get_group(t).to_numpy() if t in k_by.groups else []
+            rows.append(row)
+    table = pd.DataFrame(rows)
+    cand = table.loc[table["n_nuclei"] >= min_nuclei, "tile_id"]
+    pool_k = np.concatenate([np.asarray(k_of_tile[t], float) for t in cand] or [np.zeros(0)])
+    thr = np.quantile(pool_k, q) if len(pool_k) else np.inf
+    table["K_threshold"] = thr
+    table["frac_K_hi"] = [
+        float(np.mean(np.asarray(k_of_tile[t]) > thr)) if len(k_of_tile[t]) else np.nan
+        for t in table["tile_id"]
+    ]
+    return combine_dist(table, min_nuclei)
