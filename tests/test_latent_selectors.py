@@ -50,3 +50,38 @@ def test_kmeans_pick_returns_unique_unlabeled():
     emb = _clusters(4)
     chosen, _ = cluster_select(emb, [0, 20], 5, np.random.default_rng(1), pick="centroid", min_cluster=3)
     assert len(set(chosen)) == 5 and not set(chosen) & {0, 20}
+
+
+def _three_clusters_plus_border(seed=0):
+    rng = np.random.default_rng(seed)
+    centers = np.array([[0, 0], [6, 0], [0, 6]], float)
+    pts = np.concatenate([c + rng.normal(0, 0.5, (30, 2)) for c in centers])
+    return np.concatenate([pts, [[3.0, 3.0]]])  # indeks 90: punkt graniczny między klastrami
+
+
+def test_fcm_memberships_sum_to_one():
+    from histopathology_pnw.al.latent_selectors import fuzzy_cmeans, membership_entropy
+
+    emb = _three_clusters_plus_border()
+    U, V = fuzzy_cmeans(emb, 3, seed=0)
+    assert U.shape == (91, 3) and V.shape == (3, 2)
+    assert np.allclose(U.sum(axis=1), 1.0)
+    assert int(np.argmax(membership_entropy(U))) == 90
+
+
+def test_fcm_boundary_rule_picks_border_point():
+    from histopathology_pnw.al.latent_selectors import fcm_select
+
+    emb = _three_clusters_plus_border()
+    chosen, info = fcm_select(emb, [0], 1, np.random.default_rng(0), rule="boundary", c=3)
+    assert chosen == [90] and info["entropy_selected"] > 0.9
+
+
+def test_fcm_uncovered_rule_covers_other_clusters_and_is_unique():
+    from histopathology_pnw.al.latent_selectors import fcm_select
+
+    emb = _three_clusters_plus_border()
+    chosen, info = fcm_select(emb, [0], 2, np.random.default_rng(1), rule="uncovered")
+    assert 0 not in chosen and len(set(chosen)) == 2
+    assert {i // 30 for i in chosen if i < 90} | {0} == {0, 1, 2}
+    assert 0 < info["cluster_cover"] <= 1.0

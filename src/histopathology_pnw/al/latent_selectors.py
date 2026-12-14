@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import numpy as np
 
+from histopathology_pnw.fuzzy.fcm import fit_fcm, fuzzy_cmeans, membership_entropy  # noqa: F401
+
 
 def min_dist_to_set(emb: np.ndarray, idx: list[int]) -> np.ndarray:
     # dla każdego punktu: odległość euklidesowa do najbliższego z punktów `idx`
@@ -119,3 +121,40 @@ def cluster_select(emb: np.ndarray, labeled_idx: list[int], n_select: int, rng: 
         lab_count[c] += 1
     covered = int((lab_count > 0).sum())
     return chosen, dict(n_clusters=int(k), cluster_cover=covered / k)
+
+
+def fcm_select(emb: np.ndarray, labeled_idx: list[int], n_select: int, rng: np.random.Generator,
+               rule: str = "uncovered", m: float = 2.0, c: int | None = None,
+               dim: int | None = 16) -> tuple[list[int], dict]:
+    # rule="uncovered": jak TypiClust, ale miękko. Pokrycie klastra j = suma przynależności oznaczonych kafli do j.
+    #   n_select razy: klaster o najmniejszym pokryciu (remis: największa masa przynależności), w nim nieoznaczony kafel
+    #   o największej przynależności do tego klastra (najbardziej typowy), potem pokrycie rośnie o wiersz U wybranego kafla.
+    # rule="boundary": n_select nieoznaczonych kafli o największej entropii przynależności (najbardziej "graniczne").
+    #   Uwaga: bez mechanizmu różnorodności, więc wybrane kafle mogą leżeć blisko siebie.
+    n = len(emb)
+    lab = set(labeled_idx)
+    n_select = min(n_select, n - len(lab))
+    c = max(2, min(c or (len(lab) + n_select), n))
+    U, fit = fit_fcm(emb, c, m=m, dim=dim, seed=int(rng.integers(2**31 - 1)))
+    H = membership_entropy(U)
+    unl = np.array([i for i in range(n) if i not in lab], dtype=int)
+    cov = U[list(lab)].sum(axis=0) if lab else np.zeros(c)
+    chosen: list[int] = []
+    if rule == "boundary":
+        chosen = [int(i) for i in unl[np.argsort(-H[unl], kind="stable")][:n_select]]
+        cov = cov + U[chosen].sum(axis=0)
+    elif rule == "uncovered":
+        mass = U.sum(axis=0)
+        avail = set(unl.tolist())
+        for _ in range(n_select):
+            j = int(np.lexsort((-mass, cov))[0])
+            cand = np.array(sorted(avail))
+            i = int(cand[np.argmax(U[cand, j])])
+            chosen.append(i)
+            avail.remove(i)
+            cov = cov + U[i]
+    else:
+        raise ValueError(f"nieznana reguła FCM: {rule}")
+    info = dict(n_clusters=int(c), cluster_cover=float((cov >= 0.5).mean()),  # miękko: klaster pokryty, gdy suma przynależności >= 0,5
+                entropy_selected=float(H[chosen].mean()) if chosen else 0.0, **fit)
+    return chosen, info
