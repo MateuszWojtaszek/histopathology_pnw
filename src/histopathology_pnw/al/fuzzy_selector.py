@@ -276,18 +276,24 @@ def distances(a: np.ndarray, b: np.ndarray) -> np.ndarray:
 
 
 def typicality(
-    features: dict[str, np.ndarray], keys: list[str], split_key, k: int = NEIGHBOURS
+    features: dict[str, np.ndarray],
+    keys: list[str],
+    split_key,
+    k: int = NEIGHBOURS,
+    slide_of: dict[str, str] | None = None,
 ) -> dict[str, float]:
     """1 for the tile of the pool `keys` with the closest neighbours, towards 0 for outliers.
 
-    Mean distance to the k nearest tiles of OTHER images (tiles of one slide share the staining,
-    they would make every tile look typical)."""
+    Mean distance to the k nearest tiles of OTHER slides (tiles of one slide share the staining,
+    they would make every tile look typical). `slide_of`: image id -> slide, for datasets with
+    several images of one slide (CAMELYON17); None: every image is a slide of its own."""
     X = np.stack([features[t] for t in keys]).astype(float)
-    image = np.array([split_key(t)[0] for t in keys])
+    slide = [split_key(t)[0] for t in keys]
+    slide = np.array(slide if slide_of is None else [slide_of[i] for i in slide])
     d = distances(X, X)
-    d[image[:, None] == image[None, :]] = np.inf
+    d[slide[:, None] == slide[None, :]] = np.inf
     if np.isfinite(d).sum(axis=1).min() == 0:
-        raise ValueError("typicality needs tiles of at least two images")
+        raise ValueError("typicality needs tiles of at least two slides")
     near = np.sort(d, axis=1)[:, :k]
     mean = np.nanmean(np.where(np.isfinite(near), near, np.nan), axis=1)
     return dict(zip(keys, 1 - percentile_of(mean, mean) + 1 / len(keys), strict=True))

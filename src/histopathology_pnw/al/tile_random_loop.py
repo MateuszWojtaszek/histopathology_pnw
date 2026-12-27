@@ -21,6 +21,9 @@ Same simulation and training recipe as `random_loop.py`, but the unit of annotat
 Each finished round is appended to `results.csv`; rerunning skips finished rounds (resume).
 
     uv run --no-sync python -m histopathology_pnw.al.tile_random_loop --seeds 0 1 2
+
+`--dataset camelyon17` runs the same loop on the CAMELYON17 images (`datasets/al_images.py`).
+They have no nucleus masks: `val_*` then equals `val_oracle_*`, the oracle being the reference.
 """
 
 import argparse
@@ -29,7 +32,7 @@ import shutil
 import time
 from collections import Counter
 from contextlib import contextmanager, nullcontext
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -55,12 +58,10 @@ from histopathology_pnw.al.tile_selectors import (
     tta_kd_tile_scores,
 )
 from histopathology_pnw.config import Settings
-from histopathology_pnw.datasets import monuseg
-from histopathology_pnw.datasets.monuseg import Sample, read_image, read_mask
+from histopathology_pnw.datasets.al_images import DATASETS, ALImages, load_al_images
 from histopathology_pnw.device import get_device
 from histopathology_pnw.inference import predict
 from histopathology_pnw.metrics import evaluate_all, summarize
-from histopathology_pnw.models.oracle import oracle_masks
 from histopathology_pnw.models.student import (
     build_student_init,
     enable_gradient_checkpointing,
@@ -75,6 +76,7 @@ KEY_SEP = "#t"  # tile key: "<image_id>#t<tile:02d>"
 
 @dataclass
 class TileALConfig(RandomALConfig):
+    dataset: str = "monuseg"  # datasets/al_images.py
     initial: int = 32  # labelled tiles in the first round (= 2 images in pixels)
     step: int = 32  # tiles added per round
     tile: int = 256
@@ -89,7 +91,7 @@ class TileALConfig(RandomALConfig):
     # how the next tiles are chosen (al/tile_selectors.py; "oracle_peek" is a diagnostic)
     tile_selector: str = "random"
     # SAM tile features (uncertainty/tile_embeddings.py, grid 256/248) for kcenter / kmeans_hard;
-    # None: <outputs>/tile_embeddings/monuseg/sam_vitl_g256s248_neck.npy
+    # None: <outputs>/tile_embeddings/<dataset>/sam_vitl_g256s248_neck.npy
     embeddings: str | None = None
     # (lo, hi): draw the next tiles at random from the score percentiles (lo, hi] instead of
     # taking the top; None: the top of the ranking (al/tile_selectors.pick_tiles)
@@ -97,7 +99,8 @@ class TileALConfig(RandomALConfig):
     max_per_image: int | None = None  # at most this many new tiles of one image per round
     max_per_image_total: int | None = None  # at most this many labelled tiles of one image
     # True: at most ceil(k * share of the organ in the pool) new tiles of an organ per round
-    # (configs/monuseg_train_organs_tcga.csv); not for random, kcenter, kmeans_hard
+    # (configs/monuseg_train_organs_tcga.csv); not for random, kcenter, kmeans_hard.
+    # CAMELYON17 is one tissue: there the limit is per medical centre
     organ_cap: bool = False
     # pool images of these organs are left out (another pool: needs its own random baseline)
     exclude_organs: list[str] | None = None
@@ -111,6 +114,10 @@ class TileALConfig(RandomALConfig):
     log_mc_passes: int = 8
 
     def __post_init__(self) -> None:
+        if self.dataset not in DATASETS:
+            raise ValueError(f"dataset must be one of {DATASETS}")
+        if self.exclude_organs and self.dataset != "monuseg":
+            raise ValueError("exclude_organs is for MoNuSeg only")
         if self.tile_selector not in SELECTORS:
             raise ValueError(f"tile_selector must be one of {SELECTORS}")
         if self.keep_checkpoints not in ("all", "last", "none"):
@@ -321,8 +328,7 @@ def evaluate_val_tiles(
 
 def run_tile_random_al(
     cfg: TileALConfig,
-    pool: list[Sample],
-    val: list[Sample],
+    data: ALImages,
     out_dir: Path,
     oracle_val_pq: float | None = None,
     device: torch.device | None = None,
@@ -336,9 +342,8 @@ def run_tile_random_al(
     done = set(results["n_labeled"]) if len(results) else set()
 
     # oracle "annotations": whole pool images, cached, then cut into tiles
-    pool_ids = [s.image_id for s in pool]
-    masks = dict(zip(pool_ids, oracle_masks(pool), strict=True))
-    images = {s.image_id: read_image(s.image_path) for s in pool}
+    masks = dict(zip(data.pool, data.oracle(data.pool), strict=True))
+    images = {i: data.read(i) for i in data.pool}
     flows = None
     if cfg.full_image_flows:
         flows = {i: full_image_flows(m, device) for i, m in masks.items()}
@@ -347,11 +352,11 @@ def run_tile_random_al(
     if cfg.tile_selector == "random" and not cfg.log_scores:
         del images, masks  # the other selectors (and the score log) segment the whole images
     order = draw_order(keys, cfg.seed)
-    organ_of = monuseg.organ_of_image() if cfg.organ_cap else None
+    organ_of = data.groups() if cfg.organ_cap else None
     rank = {k: r for r, k in enumerate(order)}
     features = None
     emb = cfg.embeddings or (
-        Settings().outputs_dir / "tile_embeddings" / "monuseg" / "sam_vitl_g256s248_neck.npy"
+        Settings().outputs_dir / "tile_embeddings" / data.name / "sam_vitl_g256s248_neck.npy"
     )
     if cfg.tile_selector in ("kcenter", "kmeans_hard", "combo_div", "fuzzy", "mean_mid") or (
         cfg.log_scores and Path(emb).is_file()
@@ -363,7 +368,7 @@ def run_tile_random_al(
 
     typical = None
     if cfg.tile_selector in ("fuzzy", "mean_mid"):
-        typical = typicality(features, keys, split_key)
+        typical = typicality(features, keys, split_key, slide_of=data.slides())
 
     def select_next(student, labeled: list[str], k: int) -> tuple[list[str], pd.DataFrame | None]:
         done_tiles = set(labeled)
@@ -465,10 +470,10 @@ def run_tile_random_al(
             max_per_organ=organ_quota(keys, organ_of, split_key, k) if cfg.organ_cap else None,
         )
 
-    val_images = [read_image(s.image_path) for s in val]
-    val_gt = [read_mask(s) for s in val]
-    val_oracle = oracle_masks(val)
-    val_ids = [s.image_id for s in val]
+    val_ids = data.val
+    val_images = [data.read(i) for i in val_ids]
+    val_gt = data.reference(val_ids)
+    val_oracle = data.oracle(val_ids)
 
     init_path = out_dir / "student_init.pth"
     if not init_path.is_file():
@@ -584,7 +589,8 @@ def run_tile_random_al(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Random tile-selection AL on MoNuSeg.")
+    parser = argparse.ArgumentParser(description="Tile-selection AL on MoNuSeg or CAMELYON17.")
+    parser.add_argument("--dataset", choices=DATASETS, default="monuseg")
     parser.add_argument("--seeds", type=int, nargs="+", default=[0])
     parser.add_argument(
         "--out-dir", type=Path, help="default: <outputs>/al_random_tiles/{full,smoke}"
@@ -616,7 +622,7 @@ def main() -> None:
     parser.add_argument(
         "--organ-cap",
         action="store_true",
-        help="new tiles of an organ per round: at most its share of the pool",
+        help="new tiles of an organ (CAMELYON17: of a centre) per round: at most its pool share",
     )
     parser.add_argument(
         "--exclude-organs", nargs="+", metavar="ORGAN", help="leave out these organs, e.g. Kidney"
@@ -649,26 +655,32 @@ def main() -> None:
 
     settings = Settings()
     mode = "smoke" if args.smoke else "full"
-    out_root = args.out_dir or settings.outputs_dir / "al_random_tiles" / mode
-    split = monuseg.load_train_val_split()
-    by_id = monuseg.samples_by_id("train")
-    pool = [by_id[i] for i in split["train"]]
-    val = [by_id[i] for i in split["val"]]
+    name = "al_random_tiles" if args.dataset == "monuseg" else f"al_random_tiles_{args.dataset}"
+    out_root = args.out_dir or settings.outputs_dir / name / mode
+    data = load_al_images(args.dataset)
     if args.exclude_organs:
-        organ_of = monuseg.organ_of_image()
-        unknown = set(args.exclude_organs) - {organ_of[s.image_id] for s in pool}
+        if args.dataset != "monuseg":
+            parser.error("--exclude-organs is for MoNuSeg only")
+        organ_of = data.groups()
+        unknown = set(args.exclude_organs) - {organ_of[i] for i in data.pool}
         if unknown:
             parser.error(f"--exclude-organs: not in the pool: {sorted(unknown)}")
-        pool = [s for s in pool if organ_of[s.image_id] not in args.exclude_organs]
-    oracle_val_pq = summarize(
-        evaluate_all([read_mask(s) for s in val], oracle_masks(val), [s.image_id for s in val])
-    )["pq"]
+        pool = [i for i in data.pool if organ_of[i] not in args.exclude_organs]
+        data = replace(data, pool=pool)
     device = get_device()
-    print(f"device: {device} | pool {len(pool)} images | val {len(val)} | out {out_root}")
-    print(f"oracle val PQ: {oracle_val_pq:.4f}")
+    print(
+        f"device: {device} | {data.name}: pool {len(data.pool)} images | val {len(data.val)} | "
+        f"out {out_root}"
+    )
+    oracle_val_pq = None  # without GT the oracle is the reference: nothing to reach
+    if data.truth is not None:
+        table = evaluate_all(data.truth(data.val), data.oracle(data.val), data.val)
+        oracle_val_pq = summarize(table)["pq"]
+        print(f"oracle val PQ: {oracle_val_pq:.4f}")
 
     for seed in args.seeds:
         cfg = TileALConfig(
+            dataset=args.dataset,
             seed=seed,
             max_labeled=args.max_labeled,
             gradient_checkpointing=not args.no_gradient_checkpointing,
@@ -702,7 +714,7 @@ def main() -> None:
                 shutil.copyfile(source, init.with_suffix(".partial"))
                 init.with_suffix(".partial").replace(init)
                 print(f"student init copied from {source}")
-        run_tile_random_al(cfg, pool, val, out_dir, oracle_val_pq, device)
+        run_tile_random_al(cfg, data, out_dir, oracle_val_pq, device)
 
 
 if __name__ == "__main__":

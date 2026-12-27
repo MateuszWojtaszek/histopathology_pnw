@@ -14,6 +14,9 @@
 #   LOG_SCORES=1   every measure + the real error of every pool tile, each round (scores_all/)
 #   SMOKE=1        2 tiny rounds: code check and cost of LOG_SCORES (add --array=0 --time=00:20:00)
 #   EMBEDDINGS=<..._neck.npy>   SAM tile features (combo_div), default: under $PNW_OUTPUTS_DIR
+#   DATASET=camelyon17   the same loop on CAMELYON17 (--organ-cap = limit per medical centre). First
+#       slurm/camelyon17_prepare.sbatch (oracle masks, SAM features); fuzzy and mean_mid take about
+#       2 h per seed there, so add --time=04:00:00. Results: $PNW_OUTPUTS_DIR/c17_al_tiles_<RUN>/
 # Slurm reserves CPUs x time limit from the grant (4 x 2 h = 8 CPU-h per task) until a job ends.
 # Resubmitting continues after the last finished round.
 # Results: $PNW_OUTPUTS_DIR/al_tiles_<RUN>/fullflows_m64/seed<k>/
@@ -38,15 +41,18 @@ OUT="$(uv run --no-sync python -c 'from histopathology_pnw.config import Setting
 INIT_FROM="${INIT_FROM:-$OUT/al_random/full}"
 test -f "$INIT_FROM/seed$SEED/student_init.pth"
 SUB=fullflows_m64
+DATASET="${DATASET:-monuseg}"
+PREFIX=""
+if [[ "$DATASET" == camelyon17 ]]; then PREFIX="c17_"; fi
 EXTRA=()
 if [[ -n "${LOG_SCORES:-}" ]]; then EXTRA+=(--log-scores); fi
 if [[ -n "${EMBEDDINGS:-}" ]]; then EXTRA+=(--embeddings "$EMBEDDINGS"); fi
 if [[ -n "${SMOKE:-}" ]]; then EXTRA+=(--smoke); SUB=smoke; else EXTRA+=(--max-labeled 192); fi
 
-echo "job $SLURM_JOB_ID on $(hostname), run $RUN seed $SEED: ${SEL[*]} ${EXTRA[*]}, commit $(git rev-parse --short HEAD)"
+echo "job $SLURM_JOB_ID on $(hostname), $DATASET run $RUN seed $SEED: ${SEL[*]} ${EXTRA[*]}, commit $(git rev-parse --short HEAD)"
 # --no-sync: compute nodes may have no network; the environment is synced on the login node
 uv run --no-sync python -m histopathology_pnw.al.tile_random_loop \
-    --seeds "$SEED" "${SEL[@]}" "${EXTRA[@]}" --full-image-flows --margin 64 \
+    --dataset "$DATASET" --seeds "$SEED" "${SEL[@]}" "${EXTRA[@]}" --full-image-flows --margin 64 \
     --no-gradient-checkpointing --no-stop-at-oracle --init-from "$INIT_FROM" --link-init \
-    --keep-checkpoints last --out-dir "$OUT/al_tiles_$RUN/$SUB"
+    --keep-checkpoints last --out-dir "$OUT/${PREFIX}al_tiles_$RUN/$SUB"
 echo "done $(date '+%F %T')"

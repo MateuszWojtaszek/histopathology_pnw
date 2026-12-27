@@ -42,6 +42,20 @@ def tile_ids(split: str, settings: Settings | None = None) -> list[str]:
     return m.loc[m["split"] == split, "tile_id"].tolist()
 
 
+def center_of_tile(settings: Settings | None = None) -> dict[str, str]:
+    """Medical centre (0-4) of every pool and validation tile."""
+    m = manifest(settings)
+    m = m[m["split"] != "test"]
+    return {t: f"centre {c}" for t, c in zip(m["tile_id"], m["center"], strict=True)}
+
+
+def slide_of_tile(settings: Settings | None = None) -> dict[str, str]:
+    """Slide of every pool and validation tile (4-8 tiles are cut from one slide)."""
+    m = manifest(settings)
+    m = m[m["split"] != "test"]
+    return dict(zip(m["tile_id"], m["slide_id"], strict=True))
+
+
 def read_tile(tile_id: str, settings: Settings | None = None) -> np.ndarray:
     """H x W x 3 uint8 RGB tile."""
     image = imread(tiles_root(settings) / "tiles" / f"{tile_id}.png")
