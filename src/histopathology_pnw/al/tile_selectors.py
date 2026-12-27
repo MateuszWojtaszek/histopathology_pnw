@@ -28,6 +28,7 @@ import pandas as pd
 
 from histopathology_pnw.inference import predict
 from histopathology_pnw.uncertainty import tta
+from histopathology_pnw.uncertainty.geometry import nucleus_geometry
 from histopathology_pnw.uncertainty.patches import (
     TileGrid,
     centroids,
@@ -39,6 +40,7 @@ SELECTORS = ("random", "oracle_peek", "tta_kd")
 # added for the small-budget tile runs (8 -> 64 tiles); see the section at the end of this module
 NEW_SELECTORS = ("med_kd", "mc_kd", "kcenter", "kmeans_hard")
 SELECTORS = SELECTORS + NEW_SELECTORS + ("dist_kd",)  # dist_kd: section at the end
+SELECTORS = (*SELECTORS, "combo", "combo_div")  # several measures at once: last section
 MIN_NUCLEI = 5
 
 
@@ -130,6 +132,8 @@ def pick_tiles(
     split_key=None,
     max_per_image_total: int | None = None,
     labeled_per_image: dict[str, int] | None = None,
+    organ_of: dict[str, str] | None = None,
+    max_per_organ: dict[str, int] | None = None,
 ) -> tuple[list[str], pd.DataFrame]:
     """Choose `k` tiles; returns the chosen ids (in the order taken) and `scores` with
     `eligible`, `order_rank`, `pct`, `in_band` and `selected` columns.
@@ -146,6 +150,9 @@ def pick_tiles(
 
     `max_per_image_total`: at most this many labelled tiles of one image over all rounds;
     `labeled_per_image` gives the tiles each image already has. Filled the same way.
+
+    `max_per_organ`: at most this many new tiles of an organ in this round (`organ_of` maps the
+    image to its organ, `organ_quota` gives proportional limits). Filled the same way.
     """
     table = scores.assign(
         eligible=scores["n_nuclei"] >= min_nuclei,
@@ -167,17 +174,24 @@ def pick_tiles(
     )["tile_id"].tolist()
 
     chosen = best[:k]
-    if max_per_image is not None or max_per_image_total is not None:
+    if any(m is not None for m in (max_per_image, max_per_image_total, max_per_organ)):
         before = labeled_per_image or {}
-        chosen, per_image = [], {}
+        chosen, per_image, per_organ = [], {}, {}
         for t in best:
             image_id = split_key(t)[0]
             new = per_image.get(image_id, 0)
-            if (max_per_image is None or new < max_per_image) and (
-                max_per_image_total is None or before.get(image_id, 0) + new < max_per_image_total
+            organ = organ_of[image_id] if max_per_organ is not None else None
+            if (
+                (max_per_image is None or new < max_per_image)
+                and (
+                    max_per_image_total is None
+                    or before.get(image_id, 0) + new < max_per_image_total
+                )
+                and (organ is None or per_organ.get(organ, 0) < max_per_organ[organ])
             ):
                 chosen.append(t)
                 per_image[image_id] = new + 1
+                per_organ[organ] = per_organ.get(organ, 0) + 1
             if len(chosen) == k:
                 break
         chosen += [t for t in best if t not in set(chosen)][: k - len(chosen)]
@@ -429,9 +443,13 @@ def dist_kd_tile_scores(
     stride=248,
     q=K_QUANTILE,
     min_nuclei=MIN_NUCLEI,
+    with_shape=False,
 ) -> pd.DataFrame:
-    """dist_kd score of every unlabelled tile from the D4 TTA of its whole pool image."""
-    rows, k_of_tile = [], {}
+    """dist_kd score of every unlabelled tile from the D4 TTA of its whole pool image.
+
+    `with_shape`: also `frac_atyp`, the share of nuclei of atypical shape (`atypical_shape`).
+    """
+    rows, k_of_tile, shapes = [], {}, []
     for image_id, tiles in _by_image(keys, split_key).items():
         pred = tta.predict_tta(student, images[image_id])
         nuclei, _ = tta.nucleus_uncertainty(pred)
@@ -440,6 +458,13 @@ def dist_kd_tile_scores(
         lab = nuclei["label"].to_numpy()
         owner = grid.tile_of(cy[lab - 1], cx[lab - 1]) if len(lab) else np.zeros(0, int)
         k_by = nuclei.assign(tile=owner).groupby("tile")["K"]
+        if with_shape:
+            shape = nucleus_geometry(pred.masks[0]).set_index("label").loc[lab]
+            names = {t: tile_key(image_id, t) for t in tiles}
+            shape = shape.assign(
+                area=nuclei["area"].to_numpy(), tile_id=pd.Series(owner).map(names).to_numpy()
+            )
+            shapes.append(shape.dropna(subset=["tile_id"]))
         for row in _kd_from_prediction(pred, image_id, tiles, size, stride, tile_key, nuclei):
             t = split_key(row["tile_id"])[1]
             k_of_tile[row["tile_id"]] = k_by.get_group(t).to_numpy() if t in k_by.groups else []
@@ -453,4 +478,84 @@ def dist_kd_tile_scores(
         float(np.mean(np.asarray(k_of_tile[t]) > thr)) if len(k_of_tile[t]) else np.nan
         for t in table["tile_id"]
     ]
+    if with_shape:
+        nuc = pd.concat(shapes, ignore_index=True)
+        nuc = nuc[nuc["tile_id"].isin(set(cand))]
+        share = nuc.assign(atyp=atypical_shape(nuc)).groupby("tile_id")["atyp"].mean()
+        table["frac_atyp"] = table["tile_id"].map(share)
     return combine_dist(table, min_nuclei)
+
+
+# ---- "combo" and "combo_div": several measures in one score ------------------------------------
+# "combo": mean percentile rank of K_median, frac_K_hi, unstable (D4 TTA) and frac_atyp (share of
+# nuclei of atypical shape). One TTA per image, no labels. Offline screening (2026-12-27, all sets
+# of up to 5 of 10 measures, tile_scores_mc: 12 tile-AL students, seeds 0-5, rounds 16 and 32):
+# top-32 gap closure 0.787 (med_kd 0.774). Adding MC gave 0.791 for twice the inference; adding
+# cellprob (U_H, U_TTA) lowered it to 0.43-0.57. The gain over med_kd is small, so hitting the
+# errors of the student is close to its ceiling: "combo_div" adds what those measures lack.
+# "combo_div": k-means of the candidates' SAM features into k groups (as "kmeans_hard"), the tile
+# with the highest combo score of each group first, then the rest by combo score. Both go through
+# `pick_tiles`, so the limits per image and per organ apply to them.
+COMBO = ("K_median", "frac_K_hi", "unstable", "frac_atyp")
+SHAPE_Q = 0.05  # tails of the shape measures over the candidate nuclei that count as atypical
+
+
+def atypical_shape(nuclei: pd.DataFrame, q: float = SHAPE_Q) -> pd.Series:
+    """True for a nucleus not cut by the image border with a shape in a tail of `nuclei`: low
+    circularity or solidity, high eccentricity or irregularity, very small or very large area."""
+    inner = ~nuclei["touches_border"].astype(bool)
+    lo, hi = (nuclei.loc[inner, [*SHAPE, "area"]].quantile(x) for x in (q, 1 - q))
+    odd = (nuclei["area"] < lo["area"]) | (nuclei["area"] > hi["area"])
+    odd |= (nuclei["circularity"] < lo["circularity"]) | (nuclei["solidity"] < lo["solidity"])
+    odd |= nuclei["eccentricity"] > hi["eccentricity"]
+    odd |= nuclei["irregularity"] > hi["irregularity"]
+    return inner & odd
+
+
+SHAPE = ("circularity", "solidity", "eccentricity", "irregularity")
+
+
+def combine_ranks(
+    table: pd.DataFrame, columns: tuple[str, ...] = COMBO, min_nuclei: int = MIN_NUCLEI
+) -> pd.DataFrame:
+    """Score = mean percentile rank of `columns` among tiles with >= min_nuclei."""
+    ranks = table.loc[table["n_nuclei"] >= min_nuclei, list(columns)].rank(pct=True)
+    table = table.assign(**{f"rank_{c}": ranks[c] for c in columns})
+    return table.assign(score=table[[f"rank_{c}" for c in columns]].mean(axis=1).fillna(0.0))
+
+
+def combo_tile_scores(
+    student, keys, images, split_key, tile_key, size=256, stride=248
+) -> pd.DataFrame:
+    """combo score of every unlabelled tile from the D4 TTA of its whole pool image."""
+    table = dist_kd_tile_scores(
+        student, keys, images, split_key, tile_key, size, stride, with_shape=True
+    )
+    return combine_ranks(table.drop(columns=["rank_K", "rank_unstable", "score"]))
+
+
+def spread_over_groups(
+    scores: pd.DataFrame,
+    features: dict[str, np.ndarray],
+    k: int,
+    seed: int = 0,
+    min_nuclei: int = MIN_NUCLEI,
+) -> pd.DataFrame:
+    """Put the best tile of each of k feature groups first: `score` + 1 for those tiles.
+
+    The original score stays in `score_combo`; `group` is -1 for tiles that are not candidates.
+    """
+    table = scores.assign(score_combo=scores["score"], group=-1)
+    ok = table["n_nuclei"] >= min_nuclei
+    if k <= 0 or not ok.any():
+        return table
+    picked, groups = kmeans_hard_pick(features, table[ok].reset_index(drop=True), k, seed)
+    table.loc[ok, "group"] = groups
+    return table.assign(score=table["score"] + table["tile_id"].isin(picked))
+
+
+def organ_quota(keys: list[str], organ_of: dict[str, str], split_key, k: int) -> dict[str, int]:
+    """New tiles allowed per organ in a round of k: its share of the pool tiles, rounded up."""
+    organs = pd.Series([organ_of[split_key(t)[0]] for t in keys])
+    share = organs.value_counts(normalize=True)
+    return {o: int(np.ceil(k * s - 1e-9)) for o, s in share.items()}

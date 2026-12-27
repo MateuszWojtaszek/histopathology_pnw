@@ -24,6 +24,9 @@ from histopathology_pnw.config import ROOT, Settings
 SPLITS = ("train", "test")
 SPLIT_FILE = ROOT / "configs" / "monuseg_split.json"
 ORGANS_FILE = ROOT / "configs" / "monuseg_train_organs.csv"
+# organ of all 37 training images, from the TCGA project of the case (GDC API, 2026-12-15);
+# ORGANS_FILE (from the PDF shipped with MoNuSeg) covers only 24 of them
+ORGANS_TCGA_FILE = ROOT / "configs" / "monuseg_train_organs_tcga.csv"
 
 
 @dataclass(frozen=True)
@@ -170,6 +173,12 @@ def organs() -> pd.DataFrame:
     The PDF says "Liver" for the lung images; the `organ` column is corrected from the disease.
     """
     return pd.read_csv(ORGANS_FILE)
+
+
+def organ_of_image() -> dict[str, str]:
+    """{image_id: organ} of all 37 official training images (`ORGANS_TCGA_FILE`)."""
+    table = pd.read_csv(ORGANS_TCGA_FILE)
+    return dict(zip(table["image_id"], table["organ"], strict=True))
 
 
 def make_train_val_split(seed: int = 0, n_val: int = 7) -> dict:

@@ -40,6 +40,7 @@ from cellpose.train import train_seg
 from histopathology_pnw.al.random_loop import RandomALConfig, _free_memory, round_sizes
 from histopathology_pnw.al.tile_selectors import (
     SELECTORS,
+    combo_tile_scores,
     dist_kd_tile_scores,
     kcenter_select,
     kmeans_hard_select,
@@ -47,7 +48,9 @@ from histopathology_pnw.al.tile_selectors import (
     mc_kd_tile_scores,
     med_kd_tile_scores,
     oracle_peek_tile_scores,
+    organ_quota,
     pick_tiles,
+    spread_over_groups,
     tta_kd_tile_scores,
 )
 from histopathology_pnw.config import Settings
@@ -92,6 +95,11 @@ class TileALConfig(RandomALConfig):
     band: tuple[float, float] | None = None
     max_per_image: int | None = None  # at most this many new tiles of one image per round
     max_per_image_total: int | None = None  # at most this many labelled tiles of one image
+    # True: at most ceil(k * share of the organ in the pool) new tiles of an organ per round
+    # (configs/monuseg_train_organs_tcga.csv); not for random, kcenter, kmeans_hard
+    organ_cap: bool = False
+    # pool images of these organs are left out (another pool: needs its own random baseline)
+    exclude_organs: list[str] | None = None
     # round checkpoints on disk: "all", "last" (only the newest round's student) or "none";
     # the loop never reads them back (selection uses the student in memory)
     keep_checkpoints: str = "all"
@@ -106,6 +114,8 @@ class TileALConfig(RandomALConfig):
             raise ValueError(f"tile_selector must be one of {SELECTORS}")
         if self.keep_checkpoints not in ("all", "last", "none"):
             raise ValueError("keep_checkpoints must be all, last or none")
+        if self.organ_cap and self.tile_selector in ("random", "kcenter", "kmeans_hard"):
+            raise ValueError(f"organ_cap has no effect with {self.tile_selector}")
         if self.band is not None:
             self.band = tuple(self.band)
             if not 0 <= self.band[0] < self.band[1] <= 1:
@@ -332,12 +342,15 @@ def run_tile_random_al(
     if cfg.tile_selector == "random" and not cfg.log_scores:
         del images, masks  # the other selectors (and the score log) segment the whole images
     order = draw_order(keys, cfg.seed)
+    organ_of = monuseg.organ_of_image() if cfg.organ_cap else None
     rank = {k: r for r, k in enumerate(order)}
     features = None
     emb = cfg.embeddings or (
         Settings().outputs_dir / "tile_embeddings" / "monuseg" / "sam_vitl_g256s248_neck.npy"
     )
-    if cfg.tile_selector in ("kcenter", "kmeans_hard") or (cfg.log_scores and Path(emb).is_file()):
+    if cfg.tile_selector in ("kcenter", "kmeans_hard", "combo_div") or (
+        cfg.log_scores and Path(emb).is_file()
+    ):
         features = load_tile_embeddings(emb, tile_key, cfg.tile, cfg.stride)
         missing = [k for k in keys if k not in features]
         if missing:
@@ -388,6 +401,14 @@ def run_tile_random_al(
             scores = dist_kd_tile_scores(
                 student, unlabeled, images, split_key, tile_key, cfg.tile, cfg.stride
             )
+        elif cfg.tile_selector in ("combo", "combo_div"):
+            scores = combo_tile_scores(
+                student, unlabeled, images, split_key, tile_key, cfg.tile, cfg.stride
+            )
+            if cfg.tile_selector == "combo_div":
+                scores = spread_over_groups(
+                    scores, features, k, seed=cfg.seed * 1000 + len(labeled)
+                )
         elif cfg.tile_selector == "mc_kd":
             scores = mc_kd_tile_scores(
                 student,
@@ -413,6 +434,8 @@ def run_tile_random_al(
             split_key=split_key,
             max_per_image_total=cfg.max_per_image_total,
             labeled_per_image=Counter(split_key(t)[0] for t in labeled),
+            organ_of=organ_of,
+            max_per_organ=organ_quota(keys, organ_of, split_key, k) if cfg.organ_cap else None,
         )
 
     val_images = [read_image(s.image_path) for s in val]
@@ -564,6 +587,14 @@ def main() -> None:
         "--max-per-image-total", type=int, help="labelled tiles per image over all rounds"
     )
     parser.add_argument(
+        "--organ-cap",
+        action="store_true",
+        help="new tiles of an organ per round: at most its share of the pool",
+    )
+    parser.add_argument(
+        "--exclude-organs", nargs="+", metavar="ORGAN", help="leave out these organs, e.g. Kidney"
+    )
+    parser.add_argument(
         "--init-from", type=Path, help="copy student_init.pth from this run (paired comparison)"
     )
     parser.add_argument(
@@ -596,6 +627,12 @@ def main() -> None:
     by_id = monuseg.samples_by_id("train")
     pool = [by_id[i] for i in split["train"]]
     val = [by_id[i] for i in split["val"]]
+    if args.exclude_organs:
+        organ_of = monuseg.organ_of_image()
+        unknown = set(args.exclude_organs) - {organ_of[s.image_id] for s in pool}
+        if unknown:
+            parser.error(f"--exclude-organs: not in the pool: {sorted(unknown)}")
+        pool = [s for s in pool if organ_of[s.image_id] not in args.exclude_organs]
     oracle_val_pq = summarize(
         evaluate_all([read_mask(s) for s in val], oracle_masks(val), [s.image_id for s in val])
     )["pq"]
@@ -617,6 +654,8 @@ def main() -> None:
             max_per_image=args.max_per_image,
             max_per_image_total=args.max_per_image_total,
             embeddings=args.embeddings,
+            organ_cap=args.organ_cap,
+            exclude_organs=args.exclude_organs,
             keep_checkpoints=args.keep_checkpoints,
             log_scores=args.log_scores,
             log_mc_passes=args.log_mc_passes,

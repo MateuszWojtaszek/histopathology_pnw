@@ -38,6 +38,9 @@ RUNS=(
     "kcenter|--selector kcenter"
     "kmeans_hard|--selector kmeans_hard"
     "dist_kd|--selector dist_kd"
+    "combo|--selector combo"
+    "combo_div|--selector combo_div"
+    "combo_div_organ|--selector combo_div --organ-cap"
 )
 
 finished() {  # results.csv of the run has the last round
