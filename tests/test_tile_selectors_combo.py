@@ -66,6 +66,20 @@ def test_spread_takes_one_tile_of_every_group_before_the_rest():
     assert s["score_combo"].tolist() == [0.9, 0.8, 0.7, 0.6, 0.2, 0.1]
 
 
+def test_band_skips_the_hardest_tiles_and_takes_the_typical_tile_of_each_group():
+    ids = [tile_key("a", t) for t in range(10)]
+    # band (0.4, 0.9] = tiles 1-5; groups {1, 2, 3} (centre: 2) and {4, 5}
+    xy = [(0, 0), (0, 0), (0, 1), (0, 2.5), (9, 0), (9, 0.1), (0, 0), (0, 0), (9, 0), (9, 0)]
+    feats = {t: np.array(v, float) for t, v in zip(ids, xy, strict=True)}
+    s = ts.spread_over_groups(table(ids, np.linspace(1, 0.1, 10)), feats, 2, band=(0.4, 0.9))
+    assert s.loc[s["in_combo_band"], "tile_id"].tolist() == ids[1:6]
+    rank = {t: i for i, t in enumerate(ids)}
+    chosen, _ = ts.pick_tiles(s, 2, rank)
+    assert chosen[0] == ids[2] and chosen[1] in ids[4:6]
+    chosen, _ = ts.pick_tiles(s, 6, rank)
+    assert set(chosen[:5]) == set(ids[1:6]) and chosen[5] == ids[0]
+
+
 def test_organ_limit_holds_and_is_dropped_only_when_nothing_else_is_left():
     organ_of = {"k": "Kidney", "b": "Breast"}
     ids = [tile_key("k", t) for t in range(6)] + [tile_key("b", t) for t in range(2)]

@@ -5,10 +5,12 @@
 # INIT_FROM/seed<k>/student_init.pth. Test images are never used.
 # Submit from the repository root on the WCSS login node, after `uv sync` and
 #   uv run dvc pull data/raw/monuseg.dvc preprocess_monuseg models/oracle/cpsam.dvc
-#   RUN=combo_div ARGS="--selector combo_div" INIT_FROM=<dir with seed<k>/student_init.pth> \
+#   RUN=combo_mid_organ ARGS="--selector combo_div --band 0.5 0.9 --organ-cap" INIT_FROM=<dir with seed<k>/student_init.pth> \
 #       sbatch -o "$HOME/logs/%x-%A_%a.log" slurm/monuseg_tiles_combo.sbatch
 #   other runs: RUN=random ARGS="--selector random"; RUN=combo ARGS="--selector combo";
-#       RUN=combo_div_organ ARGS="--selector combo_div --organ-cap"
+#       RUN=combo_div_organ ARGS="--selector combo_div --organ-cap" (the hardest tiles, no band)
+#       RUN=fuzzy_organ ARGS="--selector fuzzy --organ-cap" (type-1 Mamdani, needs EMBEDDINGS)
+#       RUN=mean_mid_organ ARGS="--selector mean_mid --organ-cap" (its control: same measures, plain mean)
 #   LOG_SCORES=1   every measure + the real error of every pool tile, each round (scores_all/)
 #   SMOKE=1        2 tiny rounds: code check and cost of LOG_SCORES (add --array=0 --time=00:20:00)
 #   EMBEDDINGS=<..._neck.npy>   SAM tile features (combo_div), default: under $PNW_OUTPUTS_DIR

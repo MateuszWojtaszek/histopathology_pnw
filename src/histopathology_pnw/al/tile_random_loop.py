@@ -37,6 +37,7 @@ import pandas as pd
 import torch
 from cellpose.train import train_seg
 
+from histopathology_pnw.al.fuzzy_selector import fuzzy_select, typicality
 from histopathology_pnw.al.random_loop import RandomALConfig, _free_memory, round_sizes
 from histopathology_pnw.al.tile_selectors import (
     SELECTORS,
@@ -114,6 +115,10 @@ class TileALConfig(RandomALConfig):
             raise ValueError(f"tile_selector must be one of {SELECTORS}")
         if self.keep_checkpoints not in ("all", "last", "none"):
             raise ValueError("keep_checkpoints must be all, last or none")
+        if self.tile_selector in ("fuzzy", "mean_mid") and (
+            self.band or self.max_per_image or self.max_per_image_total
+        ):
+            raise ValueError(f"{self.tile_selector} takes no band and no limit per image")
         if self.organ_cap and self.tile_selector in ("random", "kcenter", "kmeans_hard"):
             raise ValueError(f"organ_cap has no effect with {self.tile_selector}")
         if self.band is not None:
@@ -348,7 +353,7 @@ def run_tile_random_al(
     emb = cfg.embeddings or (
         Settings().outputs_dir / "tile_embeddings" / "monuseg" / "sam_vitl_g256s248_neck.npy"
     )
-    if cfg.tile_selector in ("kcenter", "kmeans_hard", "combo_div") or (
+    if cfg.tile_selector in ("kcenter", "kmeans_hard", "combo_div", "fuzzy", "mean_mid") or (
         cfg.log_scores and Path(emb).is_file()
     ):
         features = load_tile_embeddings(emb, tile_key, cfg.tile, cfg.stride)
@@ -356,11 +361,33 @@ def run_tile_random_al(
         if missing:
             raise ValueError(f"{len(missing)} pool tiles have no SAM features, e.g. {missing[0]}")
 
+    typical = None
+    if cfg.tile_selector in ("fuzzy", "mean_mid"):
+        typical = typicality(features, keys, split_key)
+
     def select_next(student, labeled: list[str], k: int) -> tuple[list[str], pd.DataFrame | None]:
         done_tiles = set(labeled)
         unlabeled = [t for t in order if t not in done_tiles]
         if cfg.tile_selector == "random" or k == 0:
             return unlabeled[:k], None
+        if cfg.tile_selector in ("fuzzy", "mean_mid"):
+            return fuzzy_select(
+                student,
+                unlabeled,
+                labeled,
+                k,
+                images,
+                features,
+                typical,
+                rank,
+                split_key,
+                tile_key,
+                cfg.tile,
+                cfg.stride,
+                organ_of=organ_of,
+                max_per_organ=organ_quota(keys, organ_of, split_key, k) if cfg.organ_cap else None,
+                fuzzy=cfg.tile_selector == "fuzzy",
+            )
         if cfg.tile_selector == "kcenter":
             return kcenter_select(
                 student,
@@ -407,7 +434,7 @@ def run_tile_random_al(
             )
             if cfg.tile_selector == "combo_div":
                 scores = spread_over_groups(
-                    scores, features, k, seed=cfg.seed * 1000 + len(labeled)
+                    scores, features, k, seed=cfg.seed * 1000 + len(labeled), band=cfg.band
                 )
         elif cfg.tile_selector == "mc_kd":
             scores = mc_kd_tile_scores(
@@ -428,7 +455,7 @@ def run_tile_random_al(
             scores,
             k,
             rank,
-            band=cfg.band,
+            band=None if cfg.tile_selector == "combo_div" else cfg.band,  # applied above
             max_per_image=cfg.max_per_image,
             rng=np.random.default_rng(cfg.seed * 1000 + len(labeled)),
             split_key=split_key,

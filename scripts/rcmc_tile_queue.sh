@@ -41,6 +41,9 @@ RUNS=(
     "combo|--selector combo"
     "combo_div|--selector combo_div"
     "combo_div_organ|--selector combo_div --organ-cap"
+    "fuzzy_organ|--selector fuzzy --organ-cap"
+    "mean_mid_organ|--selector mean_mid --organ-cap"
+    "combo_mid_organ|--selector combo_div --band 0.5 0.9 --organ-cap"
 )
 
 finished() {  # results.csv of the run has the last round

@@ -41,6 +41,8 @@ SELECTORS = ("random", "oracle_peek", "tta_kd")
 NEW_SELECTORS = ("med_kd", "mc_kd", "kcenter", "kmeans_hard")
 SELECTORS = SELECTORS + NEW_SELECTORS + ("dist_kd",)  # dist_kd: section at the end
 SELECTORS = (*SELECTORS, "combo", "combo_div")  # several measures at once: last section
+# al/fuzzy_selector.py: type-1 Mamdani system and its control, a plain mean of the same measures
+SELECTORS = (*SELECTORS, "fuzzy", "mean_mid")
 MIN_NUCLEI = 5
 
 
@@ -496,6 +498,12 @@ def dist_kd_tile_scores(
 # "combo_div": k-means of the candidates' SAM features into k groups (as "kmeans_hard"), the tile
 # with the highest combo score of each group first, then the rest by combo score. Both go through
 # `pick_tiles`, so the limits per image and per organ apply to them.
+# "combo_div" with a band (lo, hi): only tiles whose combo percentile is in (lo, hi] are grouped,
+# and each group gives the tile nearest its centre (typical, not the hardest). The top is left
+# out because the hardest tiles for the student are also hard for the annotator: offline
+# (2026-12-27, the same 12 students, oracle against the manual masks of the pool) the oracle PQ
+# falls from 0.69 in the easiest quarter to 0.59 in the top 5% of combo, and 27% of those tiles
+# are among the oracle's worst 10%.
 COMBO = ("K_median", "frac_K_hi", "unstable", "frac_atyp")
 SHAPE_Q = 0.05  # tails of the shape measures over the candidate nuclei that count as atypical
 
@@ -540,8 +548,12 @@ def spread_over_groups(
     k: int,
     seed: int = 0,
     min_nuclei: int = MIN_NUCLEI,
+    band: tuple[float, float] | None = None,
 ) -> pd.DataFrame:
     """Put the best tile of each of k feature groups first: `score` + 1 for those tiles.
+
+    With `band` the groups are made of the tiles whose score percentile is in (lo, hi], each
+    gives the tile nearest its centre (+ 2), then come the other tiles of the band (+ 1).
 
     The original score stays in `score_combo`; `group` is -1 for tiles that are not candidates.
     """
@@ -549,7 +561,18 @@ def spread_over_groups(
     ok = table["n_nuclei"] >= min_nuclei
     if k <= 0 or not ok.any():
         return table
-    picked, groups = kmeans_hard_pick(features, table[ok].reset_index(drop=True), k, seed)
+    if band is not None:
+        pct = table["score"].where(ok).rank(pct=True)
+        ok = table["in_combo_band"] = (pct > band[0]) & (pct <= band[1])
+        if not ok.any():
+            return table
+        table.loc[ok, "score"] += 1
+    cand = table[ok].reset_index(drop=True)
+    picked, groups = kmeans_hard_pick(features, cand, k, seed)
+    if band is not None:
+        X = pd.DataFrame(np.stack([features[t] for t in cand["tile_id"]]))
+        dist = ((X - X.groupby(groups).transform("mean")) ** 2).sum(axis=1)
+        picked = cand.loc[dist.groupby(groups).idxmin(), "tile_id"]
     table.loc[ok, "group"] = groups
     return table.assign(score=table["score"] + table["tile_id"].isin(picked))
 
