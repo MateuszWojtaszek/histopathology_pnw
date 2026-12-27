@@ -95,6 +95,11 @@ class TileALConfig(RandomALConfig):
     # round checkpoints on disk: "all", "last" (only the newest round's student) or "none";
     # the loop never reads them back (selection uses the student in memory)
     keep_checkpoints: str = "all"
+    # True: after each selection, score every pool tile on the round's student with ALL measures
+    # (D4 TTA, MC over rdrop, cellprob, nucleus geometry, SAM cluster) and its real error against
+    # the oracle, into round_XXX/scores_all/ (offline analysis only; selection is unchanged)
+    log_scores: bool = False
+    log_mc_passes: int = 8
 
     def __post_init__(self) -> None:
         if self.tile_selector not in SELECTORS:
@@ -228,6 +233,61 @@ def prune_checkpoints(out_dir: Path, keep: str, newest: Path) -> None:
             path.unlink()
 
 
+def log_round_scores(
+    student,
+    labeled: list[str],
+    selected: list[str],
+    images: dict[str, np.ndarray],
+    masks: dict[str, np.ndarray],
+    features: dict[str, np.ndarray] | None,
+    cfg: TileALConfig,
+    out: Path,
+    seed: int,
+) -> float:
+    """Every selection measure for every pool tile on this round's student, and its real error.
+
+    Writes `out`/tiles.csv, images.csv, nuclei.csv.gz: the tables of
+    `uncertainty/tile_scores_mc.py` (D4 TTA, MC over rdrop, cellprob U_MI / U_H / U_TTA, nucleus
+    geometry; per-tile PQ of the student against the oracle = the real error, for OFFLINE
+    analysis only) + `tile_id`, `selected_next` (what this run's selector picked) and
+    `sam_cluster` (k-means of the unlabelled tiles' SAM features into as many groups as tiles
+    picked, when the features are given). Returns the seconds spent.
+    """
+    from scipy.cluster.vq import kmeans2
+
+    from histopathology_pnw.uncertainty.tile_scores_mc import score_round_mc, tile_keys
+
+    t0 = time.time()
+    ids = list(images)
+    tiles, imgs, nuclei = score_round_mc(
+        student,
+        ids,
+        images,
+        masks,
+        dict.fromkeys(ids, "pool"),
+        passes=cfg.log_mc_passes,
+        mc_seed=seed,
+        tile=cfg.tile,
+        stride=cfg.stride,
+        labeled_tiles=tile_keys(set(labeled)),
+    )
+    tiles["tile_id"] = [
+        tile_key(i, t) for i, t in zip(tiles["image_id"], tiles["tile"], strict=True)
+    ]
+    tiles["selected_next"] = tiles["tile_id"].isin(set(selected))
+    tiles["sam_cluster"] = -1
+    cand = tiles.index[~tiles["labeled"] & tiles["tile_id"].isin(features or {})]
+    if features is not None and len(cand) >= 2:
+        X = np.stack([features[t] for t in tiles.loc[cand, "tile_id"]]).astype(np.float64)
+        _, groups = kmeans2(X, min(max(len(selected), 2), len(cand)), minit="++", seed=seed)
+        tiles.loc[cand, "sam_cluster"] = groups
+    out.mkdir(parents=True, exist_ok=True)
+    tiles.to_csv(out / "tiles.csv", index=False)
+    imgs.to_csv(out / "images.csv", index=False)
+    nuclei.to_csv(out / "nuclei.csv.gz", index=False)
+    return time.time() - t0
+
+
 def draw_order(keys: list[str], seed: int) -> list[str]:
     """The seed's permutation of the pool tiles; round n labels the first n."""
     rng = np.random.default_rng(seed)
@@ -269,15 +329,15 @@ def run_tile_random_al(
         flows = {i: full_image_flows(m, device) for i, m in masks.items()}
     keys, tile_images, tile_masks = cut_pool(images, masks, cfg.tile, cfg.stride, flows, cfg.margin)
     del flows
-    if cfg.tile_selector == "random":
-        del images, masks  # the other selectors segment the whole pool images
+    if cfg.tile_selector == "random" and not cfg.log_scores:
+        del images, masks  # the other selectors (and the score log) segment the whole images
     order = draw_order(keys, cfg.seed)
     rank = {k: r for r, k in enumerate(order)}
     features = None
-    if cfg.tile_selector in ("kcenter", "kmeans_hard"):
-        emb = cfg.embeddings or (
-            Settings().outputs_dir / "tile_embeddings" / "monuseg" / "sam_vitl_g256s248_neck.npy"
-        )
+    emb = cfg.embeddings or (
+        Settings().outputs_dir / "tile_embeddings" / "monuseg" / "sam_vitl_g256s248_neck.npy"
+    )
+    if cfg.tile_selector in ("kcenter", "kmeans_hard") or (cfg.log_scores and Path(emb).is_file()):
         features = load_tile_embeddings(emb, tile_key, cfg.tile, cfg.stride)
         missing = [k for k in keys if k not in features]
         if missing:
@@ -425,6 +485,19 @@ def run_tile_random_al(
         if selection is not None:
             selection.to_csv(round_dir / "selection.csv", index=False)
         select_time = time.time() - t1
+        log_time = 0.0
+        if cfg.log_scores and k_next > 0:
+            log_time = log_round_scores(
+                student,
+                labeled,
+                selected,
+                images,
+                masks,
+                features,
+                cfg,
+                round_dir / "scores_all",
+                seed=cfg.seed * 1000 + n,
+            )
 
         row = {
             "n_labeled": n,
@@ -439,6 +512,7 @@ def run_tile_random_al(
             "final_train_loss": float(train_losses[-1]),
             "train_time_s": round(train_time, 1),
             "select_time_s": round(select_time, 1),
+            "log_scores_time_s": round(log_time, 1),
             "checkpoint": str(checkpoint),
         }
         results = pd.concat([results, pd.DataFrame([row])], ignore_index=True)
@@ -506,6 +580,12 @@ def main() -> None:
     parser.add_argument(
         "--embeddings", help="SAM tile features (.npy, grid 256/248) for kcenter / kmeans_hard"
     )
+    parser.add_argument(
+        "--log-scores",
+        action="store_true",
+        help="each round: all selection measures + real error of every pool tile (scores_all/)",
+    )
+    parser.add_argument("--log-mc-passes", type=int, default=8, help="MC passes of --log-scores")
     parser.add_argument("--smoke", action="store_true", help="2 tiny rounds, 1 epoch (code check)")
     args = parser.parse_args()
 
@@ -538,6 +618,8 @@ def main() -> None:
             max_per_image_total=args.max_per_image_total,
             embeddings=args.embeddings,
             keep_checkpoints=args.keep_checkpoints,
+            log_scores=args.log_scores,
+            log_mc_passes=args.log_mc_passes,
         )
         if args.smoke:
             cfg.initial, cfg.step, cfg.max_labeled = 4, 4, 8

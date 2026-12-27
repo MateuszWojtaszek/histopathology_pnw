@@ -15,7 +15,7 @@
 #SBATCH --account=hpc-martinta-1783643755
 #SBATCH --partition=lem-gpu-short
 #SBATCH --gres=gpu:hopper:1
-#SBATCH --cpus-per-task=8
+#SBATCH --cpus-per-task=4
 #SBATCH --mem=64G
 #SBATCH --time=03:00:00
 #SBATCH --array=0-5

@@ -10,7 +10,8 @@
 # Start from the repository root, detached from the terminal:
 #   setsid nohup scripts/rcmc_tile_queue.sh > outputs/logs/tile_queue.log 2>&1 &
 # Options (environment): SEEDS="0 1 2", LANES=1 (runs at the same time on the GPU), KEEP=last,
-#   INIT_FROM=<outputs>/al_random/full, DRY_RUN=1 (print the queue only),
+#   INIT_FROM=<outputs>/al_random/full, DRY_RUN=1 (print the queue only), LOG_SCORES=1 (every
+#   round: all selection measures + real error of every pool tile, round_XXX/scores_all/),
 #   PY="uv run --no-sync python" (or e.g. "<repo>/.venv/bin/python" with PYTHONPATH=<worktree>/src).
 # Results: <outputs>/al_tiles_<run>/fullflows_m64/seed<k>/, logs: <outputs>/logs/tile_queue/.
 set -euo pipefail
@@ -18,6 +19,8 @@ set -euo pipefail
 SEEDS=${SEEDS:-"0 1 2"}
 LANES=${LANES:-1}
 KEEP=${KEEP:-last}
+EXTRA=""
+[[ -n "${LOG_SCORES:-}" ]] && EXTRA="--log-scores"
 PY=${PY:-"uv run --no-sync python"}
 OUT="$($PY -c 'from histopathology_pnw.config import Settings; print(Settings().outputs_dir)')"
 INIT_FROM=${INIT_FROM:-$OUT/al_random/full}
@@ -69,7 +72,7 @@ run_one() {  # seed|run|selector arguments
     if $PY -m histopathology_pnw.al.tile_random_loop \
         --seeds "$seed" $args --full-image-flows --margin 64 --max-labeled 192 \
         --no-gradient-checkpointing --init-from "$INIT_FROM" --link-init \
-        --keep-checkpoints "$KEEP" --out-dir "$OUT/al_tiles_$run/fullflows_m64" >> "$log" 2>&1; then
+        --keep-checkpoints "$KEEP" $EXTRA --out-dir "$OUT/al_tiles_$run/fullflows_m64" >> "$log" 2>&1; then
         echo "$(date '+%F %T') done  $run seed $seed: $(grep -c 'round n_labeled' "$log") round lines"
     else
         echo "$(date '+%F %T') FAILED $run seed $seed (see $log)"
