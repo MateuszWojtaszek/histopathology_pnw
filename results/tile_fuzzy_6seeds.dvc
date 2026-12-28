@@ -1,0 +1,7 @@
+outs:
+- md5: e7b4cc78e13af66a4e46d39415ee8b4b.dir
+  size: 62838166
+  nfiles: 843
+  hash: md5
+  path: tile_fuzzy_6seeds
+  remote: results_wcss
